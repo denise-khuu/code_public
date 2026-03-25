@@ -1,0 +1,267 @@
+package com.devonfw.tools.ide.tool.plugin;
+
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.Collection;
+import java.util.List;
+import java.util.Set;
+
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+
+import com.devonfw.tools.ide.cli.CliException;
+import com.devonfw.tools.ide.common.Tag;
+import com.devonfw.tools.ide.context.IdeContext;
+import com.devonfw.tools.ide.io.FileAccess;
+import com.devonfw.tools.ide.process.ProcessContext;
+import com.devonfw.tools.ide.process.ProcessErrorHandling;
+import com.devonfw.tools.ide.step.Step;
+import com.devonfw.tools.ide.tool.LocalToolCommandlet;
+import com.devonfw.tools.ide.tool.ToolInstallRequest;
+import com.devonfw.tools.ide.tool.ide.IdeToolCommandlet;
+
+/**
+ * Base class for {@link LocalToolCommandlet}s that support plugins. It can automatically install configured plugins for the tool managed by this commandlet.
+ */
+public abstract class PluginBasedCommandlet extends LocalToolCommandlet {
+
+  private static final Logger LOG = LoggerFactory.getLogger(PluginBasedCommandlet.class);
+
+  private ToolPlugins plugins;
+
+  /**
+   * The constructor.
+   *
+   * @param context the {@link IdeContext}.
+   * @param tool the {@link #getName() tool name}.
+   * @param tags the {@link #getTags() tags} classifying the tool. Should be created via {@link Set#of(Object) Set.of} method.
+   */
+  public PluginBasedCommandlet(IdeContext context, String tool, Set<Tag> tags) {
+
+    super(context, tool, tags);
+  }
+
+  /**
+   * @return the {@link ToolPlugins} of this {@link PluginBasedCommandlet}.
+   */
+  public ToolPlugins getPlugins() {
+
+    if (this.plugins == null) {
+      ToolPlugins toolPlugins = new ToolPlugins();
+
+      // Load project-specific plugins
+      Path pluginsPath = getPluginsConfigPath();
+      loadPluginsFromDirectory(toolPlugins, pluginsPath);
+
+      // Load user-specific plugins, this is done after loading the project-specific plugins so the user can potentially
+      // override plugins (e.g. change active flag).
+      Path userPluginsPath = getUserHomePluginsConfigPath();
+      loadPluginsFromDirectory(toolPlugins, userPluginsPath);
+
+      this.plugins = toolPlugins;
+    }
+
+    return this.plugins;
+  }
+
+  private void loadPluginsFromDirectory(ToolPlugins map, Path pluginsPath) {
+
+    List<Path> children = this.context.getFileAccess()
+        .listChildren(pluginsPath, p -> p.getFileName().toString().endsWith(IdeContext.EXT_PROPERTIES));
+    for (Path child : children) {
+      ToolPluginDescriptor descriptor = ToolPluginDescriptor.of(child, this.context, isPluginUrlNeeded());
+      map.add(descriptor);
+    }
+  }
+
+  /**
+   * @return {@code true} if {@link ToolPluginDescriptor#url() plugin URL} property is needed, {@code false} otherwise.
+   */
+  protected boolean isPluginUrlNeeded() {
+
+    return false;
+  }
+
+  /**
+   * @return the {@link Path} to the folder with the plugin configuration files inside the settings.
+   */
+  protected Path getPluginsConfigPath() {
+
+    return this.context.getSettingsPath().resolve(this.tool).resolve(IdeContext.FOLDER_PLUGINS);
+  }
+
+  private Path getUserHomePluginsConfigPath() {
+
+    return this.context.getUserHomeIde().resolve(IdeContext.FOLDER_SETTINGS).resolve(this.tool).resolve(IdeContext.FOLDER_PLUGINS);
+  }
+
+  /**
+   * @return the {@link Path} where the plugins of this {@link IdeToolCommandlet} shall be installed.
+   */
+  public Path getPluginsInstallationPath() {
+
+    return this.context.getPluginsPath().resolve(this.tool);
+  }
+
+  @Override
+  protected void postInstall(ToolInstallRequest request) {
+
+    super.postInstall(request);
+    Path pluginsInstallationPath = getPluginsInstallationPath();
+    FileAccess fileAccess = this.context.getFileAccess();
+    if (!request.isAlreadyInstalled()) {
+      fileAccess.delete(pluginsInstallationPath);
+      List<Path> markerFiles = fileAccess.listChildren(this.context.getIdeHome().resolve(IdeContext.FOLDER_DOT_IDE), Files::isRegularFile);
+      for (Path path : markerFiles) {
+        if (path.getFileName().toString().startsWith("plugin." + getName())) {
+          LOG.debug("Plugin marker file {} got deleted.", path);
+          fileAccess.delete(path);
+        }
+      }
+    }
+    fileAccess.mkdirs(pluginsInstallationPath);
+    installPlugins(request.getProcessContext());
+  }
+
+  private void installPlugins(ProcessContext pc) {
+    installPlugins(getPlugins().getPlugins(), pc);
+  }
+
+  /**
+   * Method to install active plugins or to handle install for inactive plugins
+   *
+   * @param plugins as {@link Collection} of plugins to install.
+   * @param pc the {@link ProcessContext} to use.
+   */
+  protected void installPlugins(Collection<ToolPluginDescriptor> plugins, ProcessContext pc) {
+    for (ToolPluginDescriptor plugin : plugins) {
+      Path pluginMarkerFile = retrievePluginMarkerFilePath(plugin);
+      boolean pluginMarkerFileExists = pluginMarkerFile != null && Files.exists(pluginMarkerFile);
+      if (pluginMarkerFileExists) {
+        LOG.debug("Markerfile for IDE {} and plugin '{}' already exists.", getName(), plugin.name());
+      }
+      if (plugin.active()) {
+        if (this.context.isForcePlugins() || !pluginMarkerFileExists) {
+          Step step = this.context.newStep("Install plugin " + plugin.name());
+          step.run(() -> doInstallPluginStep(plugin, step, pc));
+        } else {
+          LOG.debug("Skipping installation of plugin '{}' due to existing marker file: {}", plugin.name(), pluginMarkerFile);
+        }
+      } else {
+        if (!pluginMarkerFileExists) {
+          handleInstallForInactivePlugin(plugin);
+        }
+      }
+    }
+  }
+
+  private void doInstallPluginStep(ToolPluginDescriptor plugin, Step step, ProcessContext pc) {
+    boolean result = installPlugin(plugin, step, pc);
+    if (result) {
+      createPluginMarkerFile(plugin);
+    }
+  }
+
+  /**
+   * @param plugin the {@link ToolPluginDescriptor plugin} to search for.
+   * @return Path to the plugin marker file.
+   */
+  public Path retrievePluginMarkerFilePath(ToolPluginDescriptor plugin) {
+    if (this.context.getIdeHome() != null) {
+      return this.context.getIdeHome().resolve(IdeContext.FOLDER_DOT_IDE)
+          .resolve("plugin" + "." + getName() + "." + getInstalledEdition() + "." + plugin.name());
+    }
+    return null;
+  }
+
+  /**
+   * Creates a marker file for a plugin in $IDE_HOME/.ide/plugin.«ide».«plugin-name»
+   *
+   * @param plugin the {@link ToolPluginDescriptor plugin} for which the marker file should be created.
+   */
+  public void createPluginMarkerFile(ToolPluginDescriptor plugin) {
+    Path pluginMarkerFilePath = retrievePluginMarkerFilePath(plugin);
+    if (pluginMarkerFilePath != null) {
+      FileAccess fileAccess = this.context.getFileAccess();
+      fileAccess.mkdirs(pluginMarkerFilePath.getParent());
+      fileAccess.touch(pluginMarkerFilePath);
+    }
+  }
+
+  /**
+   * @param plugin the {@link ToolPluginDescriptor} to install.
+   * @param step the {@link Step} for the plugin installation.
+   * @param pc the {@link ProcessContext} to use.
+   * @return boolean true if the installation of the plugin succeeded, false if not.
+   */
+  public abstract boolean installPlugin(ToolPluginDescriptor plugin, Step step, ProcessContext pc);
+
+  /**
+   * @param plugin the {@link ToolPluginDescriptor} to install.
+   * @param step the {@link Step} for the plugin installation.
+   */
+  public void installPlugin(ToolPluginDescriptor plugin, final Step step) {
+    ProcessContext pc = this.context.newProcess().errorHandling(ProcessErrorHandling.THROW_CLI);
+    ToolInstallRequest request = new ToolInstallRequest(true);
+    request.setProcessContext(pc);
+    install(request);
+    installPlugin(plugin, step, pc);
+  }
+
+  /**
+   * @param plugin the {@link ToolPluginDescriptor} to uninstall.
+   */
+  public void uninstallPlugin(ToolPluginDescriptor plugin) {
+
+    boolean error = false;
+    Path pluginsPath = getPluginsInstallationPath();
+    if (!Files.isDirectory(pluginsPath)) {
+      LOG.debug("Omitting to uninstall plugin {} ({}) as plugins folder does not exist at {}",
+          plugin.name(), plugin.id(), pluginsPath);
+      error = true;
+    }
+    FileAccess fileAccess = this.context.getFileAccess();
+    Path match = fileAccess.findFirst(pluginsPath, p -> p.getFileName().toString().startsWith(plugin.id()), false);
+    if (match == null) {
+      LOG.debug("Omitting to uninstall plugin {} ({}) as plugins folder does not contain a match at {}",
+          plugin.name(), plugin.id(), pluginsPath);
+      error = true;
+    }
+    if (error) {
+      LOG.error("Could not uninstall plugin {} because we could not find an installation", plugin);
+    } else {
+      fileAccess.delete(match);
+      LOG.info("Successfully uninstalled plugin {}", plugin);
+    }
+  }
+
+  /**
+   * @param key the filename of the properties file configuring the requested plugin (typically excluding the ".properties" extension).
+   * @return the {@link ToolPluginDescriptor} for the given {@code key}.
+   */
+  public ToolPluginDescriptor getPlugin(String key) {
+
+    if (key == null) {
+      return null;
+    }
+    if (key.endsWith(IdeContext.EXT_PROPERTIES)) {
+      key = key.substring(0, key.length() - IdeContext.EXT_PROPERTIES.length());
+    }
+
+    ToolPlugins toolPlugins = getPlugins();
+    ToolPluginDescriptor pluginDescriptor = toolPlugins.getByName(key);
+    if (pluginDescriptor == null) {
+      throw new CliException(
+          "Could not find plugin " + key + " at " + getPluginsConfigPath().resolve(key) + ".properties");
+    }
+    return pluginDescriptor;
+  }
+
+  /**
+   * @param plugin the in{@link ToolPluginDescriptor#active() active} {@link ToolPluginDescriptor} that is skipped for regular plugin installation.
+   */
+  protected void handleInstallForInactivePlugin(ToolPluginDescriptor plugin) {
+
+    LOG.debug("Omitting installation of inactive plugin {} ({}).", plugin.name(), plugin.id());
+  }
+}
